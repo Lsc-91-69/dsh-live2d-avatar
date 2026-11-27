@@ -68,14 +68,14 @@ const assert = (label, condition, detail = '') => {
 }
 
 const route = captured.routes[0]
-async function call(url, headers = {}) {
+async function call(url, headers = {}, method = 'GET') {
   const chunks = []
   const res = new Writable({ write(chunk, _encoding, callback) { chunks.push(chunk); callback() } })
   res.statusCode = 0
   res.headers = null
   res.writeHead = (status, headers) => { res.statusCode = status; res.headers = headers ?? {}; return res }
   const finished = new Promise(resolve => res.on('finish', resolve))
-  await route.handler({ url, headers }, res)
+  await route.handler({ url, headers, method }, res)
   await finished
   const body = Buffer.concat(chunks)
   return { status: res.statusCode, headers: res.headers, body }
@@ -759,6 +759,49 @@ console.log('\n— 黄灯的第二条路：tools/pre-execute（不依赖审批�
   await json('/live2d/probe-status?set=clear')
 }
 
+console.log('\n— 右键菜单：问一句 / 投喂 / 查余额 —')
+{
+  const html = (await call('/live2d/pet')).body.toString('utf8')
+  const host = readFileSync(join(HERE, '..', 'host.js'), 'utf8')
+
+  // 页面侧
+  assert('页面有菜单容器', html.includes('id="menu"'))
+  assert('三个入口都在', html.includes('data-act="ask"') && html.includes('data-act="feed"') && html.includes('data-act="balance"'))
+  assert('有输入框', html.includes('id="askInput"'))
+  assert('右键只在身体上生效', html.includes("addEventListener('contextmenu'") && /contextmenu[\s\S]{0,200}onModel\(/.test(html))
+  assert('点了外面会收起', /menuEl\.contains\(event\.target\)/.test(html) && html.includes('closeMenu()'))
+  assert('Esc 能关', /Escape[\s\S]{0,60}closeMenu\(\)/.test(html))
+
+  // 菜单伸出身体的部分必须能点：轮廓判定只认身体，所以菜单开着时要停用它
+  assert('菜单矩形并进了 hitbox', /menuOpen[\s\S]{0,400}menuEl\.getBoundingClientRect\(\)/.test(host))
+  assert('菜单开着时停用轮廓判定', html.includes("if (menuOpen) { post('mask', { cols: 0, rows: 0, bits: '' }); return; }"))
+  assert('开合菜单立刻重报 hitbox', /function openMenu[\s\S]{0,900}reportHitbox\(\)/.test(html))
+
+  // 外壳：默认右键菜单必须关掉，否则会先弹 WebView2 那一套
+  const pet = readFileSync(join(HERE, '..', 'pet', 'dsh-pet.ps1'), 'utf8')
+  assert('关掉了 WebView2 默认右键菜单', pet.includes('AreDefaultContextMenusEnabled = $false'))
+
+  // 后端
+  assert('三条路由都注册了', host.includes("'/live2d/ask'") && host.includes("'/live2d/feed'") && host.includes("'/live2d/balance'"))
+
+  const askGet = await call('/live2d/ask')
+  check('ask 只接受 POST', askGet.status, 405)
+  const askEmpty = await call('/live2d/ask', {}, 'POST')
+  check('ask 空问句被拒', askEmpty.status, 400)
+  const feedGet = await call('/live2d/feed')
+  check('feed 只接受 POST', feedGet.status, 405)
+
+  // 投喂要能跨重启记住 —— 连喂两次，计数必须递增
+  const f1 = JSON.parse((await call('/live2d/feed', {}, 'POST')).body.toString('utf8'))
+  const f2 = JSON.parse((await call('/live2d/feed', {}, 'POST')).body.toString('utf8'))
+  assert('投喂成功并回话', f1.ok === true && typeof f1.text === 'string' && f1.text.length > 0)
+  assert('投喂计数递增', f2.count === f1.count + 1, `${f1.count} -> ${f2.count}`)
+  assert('投喂带表情', typeof f1.emotion === 'string' && f1.emotion.length > 0)
+
+  // 没配密钥时必须明说，不能假装查过
+  const bal = JSON.parse((await call('/live2d/balance')).body.toString('utf8'))
+  assert('没密钥时明确说清楚', bal.ok === false && typeof bal.reason === 'string' && bal.reason.length > 0, bal.reason)
+}
 console.log('\n— 失败要留痕：静默 catch 与未接的 Promise —')
 {
   const host = readFileSync(join(HERE, '..', 'host.js'), 'utf8')

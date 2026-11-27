@@ -467,6 +467,9 @@ if (-not $NoTransparent) {
 try {
   $controller.CoreWebView2.Settings.AreDefaultContextMenusEnabled = $false
   $controller.CoreWebView2.Settings.IsStatusBarEnabled = $false
+        # 右键菜单由页面自己画（问我一句 / 投喂 / 查余额）。
+        # 不关掉默认菜单的话，右键会先弹 WebView2 那一套（重新加载 / 检查）。
+        $controller.CoreWebView2.Settings.AreDefaultContextMenusEnabled = $false
   $controller.CoreWebView2.Settings.AreDevToolsEnabled = $false
 } catch { }
 

@@ -10,7 +10,7 @@
  *
  * 生成模型设置那一刻起，两侧就只通过 /live2d/* 路由 + /live2d/state 通信。
  */
-import { createReadStream, existsSync, mkdirSync, readdirSync, readFileSync as readFileSyncSync } from 'node:fs'
+import { createReadStream, existsSync, mkdirSync, readdirSync, readFileSync as readFileSyncSync, writeFileSync } from 'node:fs'
 import { readFile, stat } from 'node:fs/promises'
 import { basename, dirname, extname, join, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -266,10 +266,37 @@ function petPage(engine) {
   #status.waiting .dot { background: #f0b429; animation: pulse .9s ease-in-out infinite;
     box-shadow: 0 0 8px rgba(240,180,41,.9); }
   @keyframes pulse { 0%,100% { opacity: .45 } 50% { opacity: 1 } }
+  /* 右键菜单：贴着她弹出来，配色和状态栏/气泡同一套。
+     用 DOM 而不是 WinForms 的 ContextMenuStrip —— 窗口是透明无边框的，
+     系统菜单是直角+系统灰，摆在旁边会很突兀。 */
+  #menu { position: fixed; left: 0; top: 0; min-width: 136px; padding: 6px; border-radius: 10px;
+    background: rgba(18,19,23,.96); border: 1px solid rgba(255,255,255,.16);
+    box-shadow: 0 10px 28px rgba(0,0,0,.45); display: none; z-index: 30; }
+  #menu.on { display: block; }
+  #menu .item { padding: 7px 10px; border-radius: 7px; color: #e6e8ee; font-size: 12px;
+    white-space: nowrap; cursor: default; }
+  #menu .item:hover { background: rgba(77,107,254,.24); }
+  #menu .sep { height: 1px; margin: 5px 6px; background: rgba(255,255,255,.1); }
+  #menu .ask { display: none; padding: 2px 4px 4px; }
+  #menu.asking .ask { display: block; }
+  #menu.asking .item.entry { display: none; }
+  #menu.asking .sep { display: none; }
+  #menu input { width: 100%; box-sizing: border-box; padding: 6px 8px; border-radius: 7px;
+    border: 1px solid rgba(255,255,255,.18); background: rgba(0,0,0,.35); color: #eef0f4;
+    font: inherit; font-size: 12px; outline: none;
+    /* 全局是 user-select:none，输入框必须显式放开，否则选不了字 */
+    -webkit-user-select: text; user-select: text; }
 </style></head><body>
 <div id="stage"></div><div id="bubble"></div>
 <div id="status"><span class="dot"></span><span id="statusText">待机</span></div>
 <div id="hint">正在唤醒形象…</div>
+<div id="menu">
+  <div class="item entry" data-act="ask">问我一句…</div>
+  <div class="item entry" data-act="feed">投喂</div>
+  <div class="sep"></div>
+  <div class="item entry" data-act="balance">查询余额</div>
+  <div class="ask"><input id="askInput" type="text" maxlength="120" placeholder="问点什么，回车发送"></div>
+</div>
 ${scripts}
 <script>
 ${engine}
@@ -401,11 +428,23 @@ ${engine}
       x: Math.round(b.x - pad), y: Math.round(b.y - pad),
       w: Math.round(b.width + pad * 2), h: Math.round(b.height + pad * 2),
     };
+    // 菜单开着时把它并进来：外壳只按这个矩形（和轮廓）判能不能点，
+    // 菜单伸到身体之外的那部分否则会被判成空白、点不动。
+    if (menuOpen) {
+      var mr = menuEl.getBoundingClientRect();
+      if (mr.width > 0 && mr.height > 0) {
+        var x1 = Math.min(r.x, mr.left), y1 = Math.min(r.y, mr.top);
+        var x2 = Math.max(r.x + r.w, mr.right), y2 = Math.max(r.y + r.h, mr.bottom);
+        r = { x: Math.round(x1), y: Math.round(y1), w: Math.round(x2 - x1), h: Math.round(y2 - y1) };
+      }
+    }
     if (lastHitbox && lastHitbox.x === r.x && lastHitbox.y === r.y
         && lastHitbox.w === r.w && lastHitbox.h === r.h) return;
     lastHitbox = r;
     post('hitbox', r);
     // 轮廓随模型一起报。采不到就发空的，外壳会退回矩形。
+    // 菜单开着时**故意发空的**：轮廓只认她的身体，会把菜单区域判成空白。
+    if (menuOpen) { post('mask', { cols: 0, rows: 0, bits: '' }); return; }
     var m = sampleMask(MASK_COLS, MASK_ROWS);
     post('mask', m || { cols: 0, rows: 0, bits: '' });
   }
@@ -560,6 +599,110 @@ ${engine}
     var x = clientX - rect.left, y = clientY - rect.top, pad = 6;
     return x >= b.x - pad && x <= b.x + b.width + pad && y >= b.y - pad && y <= b.y + b.height + pad;
   }
+  // ── 右键菜单：问我一句 / 投喂 / 查余额 ──────────────────────────────────
+  //
+  // 有个坑必须处理：窗口是「只有她的身体接收指针」的（见外壳的 Update-PassThrough）。
+  // 菜单弹在身体旁边，伸出身体的那部分默认会被判成空白 → 点不到。
+  // 所以菜单打开期间要做两件事：
+  //   1) 把菜单矩形并进 hitbox
+  //   2) **停用轮廓判定**（轮廓只认她的身体，会把菜单区域判成空白）
+  var menuEl = document.getElementById('menu');
+  var askInput = document.getElementById('askInput');
+  var menuOpen = false;
+
+  function openMenu(clientX, clientY) {
+    menuEl.classList.add('on');
+    menuEl.classList.remove('asking');
+    menuOpen = true;
+    // 先摆出来再量尺寸，否则第一次拿到的是 0
+    var r = menuEl.getBoundingClientRect();
+    var x = Math.max(6, Math.min(clientX, window.innerWidth - r.width - 6));
+    var y = Math.max(6, Math.min(clientY, window.innerHeight - r.height - 6));
+    menuEl.style.left = Math.round(x) + 'px';
+    menuEl.style.top = Math.round(y) + 'px';
+    reportHitbox();
+  }
+
+  function closeMenu() {
+    if (!menuOpen) return;
+    menuEl.classList.remove('on');
+    menuEl.classList.remove('asking');
+    askInput.value = '';
+    menuOpen = false;
+    reportHitbox();
+  }
+
+  stage.addEventListener('contextmenu', function (event) {
+    event.preventDefault();
+    if (!onModel(event.clientX, event.clientY)) { closeMenu(); return; }
+    openMenu(event.clientX, event.clientY);
+  });
+
+  // 点到菜单外面就收起。用 pointerdown 而不是 click —— 后者要等抬起，慢一截。
+  document.addEventListener('pointerdown', function (event) {
+    if (!menuOpen) return;
+    if (menuEl.contains(event.target)) return;
+    closeMenu();
+  }, true);
+
+  window.addEventListener('keydown', function (event) {
+    if (!menuOpen) return;
+    if (event.key === 'Escape') { event.stopPropagation(); closeMenu(); }
+  }, true);
+
+  function postJson(url, body) {
+    return fetch(url, {
+      method: 'POST',
+      cache: 'no-store',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body === undefined ? {} : body),
+    }).then(function (r) { return r.json(); });
+  }
+
+  function say(text, tag) { show(text, tag, 12000); }
+
+  function doAsk(text) {
+    say('（我想想…）', LABEL.thought);
+    postJson('/live2d/ask', { text: text }).then(function (res) {
+      if (!res || res.ok !== true) { say((res && res.reason) || '这个我答不上来。', LABEL.chat); return; }
+      say(res.text, LABEL.chat);
+      if (res.emotion) { try { applyExpression(res.emotion); } catch (e) { } }
+    }).catch(function () { say('连不上，先不说了。', LABEL.chat); });
+  }
+
+  function doFeed() {
+    postJson('/live2d/feed', {}).then(function (res) {
+      if (!res || res.ok !== true) { say((res && res.reason) || '吃不下了。', LABEL.chat); return; }
+      say(res.text, '投喂');
+      if (res.emotion) { try { applyExpression(res.emotion); } catch (e) { } }
+      if (animator) { try { animator.poke(); } catch (e) { } }
+    }).catch(function () { say('……（没接住）', LABEL.chat); });
+  }
+
+  function doBalance() {
+    say('（查着呢…）', LABEL.status);
+    fetch('/live2d/balance', { cache: 'no-store' }).then(function (r) { return r.json(); }).then(function (res) {
+      if (!res || res.ok !== true) { say((res && res.reason) || '查不到余额。', LABEL.status); return; }
+      say(res.text, LABEL.status);
+    }).catch(function () { say('查询失败。', LABEL.status); });
+  }
+
+  menuEl.addEventListener('click', function (event) {
+    var item = event.target && event.target.closest ? event.target.closest('.item') : null;
+    if (!item) return;
+    var act = item.getAttribute('data-act');
+    if (act === 'ask') { menuEl.classList.add('asking'); askInput.focus(); reportHitbox(); return; }
+    if (act === 'feed') { closeMenu(); doFeed(); return; }
+    if (act === 'balance') { closeMenu(); doBalance(); return; }
+  });
+
+  askInput.addEventListener('keydown', function (event) {
+    if (event.key !== 'Enter') return;
+    event.stopPropagation();
+    var text = askInput.value.trim();
+    closeMenu();
+    if (text.length > 0) doAsk(text);
+  });
 
   // 待机换脸：没人推新表情时自己换一张（与浮层同池、同节流）
   var lastRealEmotionAt = 0;
@@ -2541,6 +2684,159 @@ export function apply(ctx, config) {
     return 'happy'
   }
 
+  // ── 桌面右键菜单的三条后端 ─────────────────────────────────────────────
+  //
+  // 为什么必须在 Host 侧做，不能放页面里：
+  //   · 问我一句 要调模型 —— 页面拿不到 ctx.get('llm')
+  //   · 投喂     要一个跨重启还记得的计数 —— 页面状态一刷新就没了
+  //   · 查余额   要读密钥、发一次 HTTPS —— 密钥绝不能下发到页面
+
+  /** 找一条能拿来问话的会话：优先正在跑的，否则用最近一条。 */
+  function pickAgent() {
+    try {
+      const agents = ctx.get('agents')
+      if (agents === undefined || typeof agents.list !== 'function') return null
+      const list = agents.list()
+      if (!Array.isArray(list) || list.length === 0) return null
+      const runningOne = list.find((a) => a?.status === 'running')
+      return runningOne ?? list[list.length - 1]
+    } catch {
+      return null
+    }
+  }
+
+  /** 读一小段 JSON 请求体。mock 请求没有流接口时直接给 null，别把测试挂住。 */
+  function readJsonBody(req, limit = 8 * 1024) {
+    return new Promise((resolveBody) => {
+      if (typeof req.on !== 'function') { resolveBody(null); return }
+      let size = 0
+      const chunks = []
+      req.on('data', (chunk) => {
+        size += chunk.length
+        if (size > limit) {
+          resolveBody(null)
+          try { req.destroy() } catch { /* 已经断了 */ }
+          return
+        }
+        chunks.push(chunk)
+      })
+      req.on('end', () => {
+        try { resolveBody(JSON.parse(Buffer.concat(chunks).toString('utf8'))) } catch { resolveBody(null) }
+      })
+      req.on('error', () => resolveBody(null))
+    })
+  }
+
+  /** 把一句问话交给模型，返回一句话的回答。 */
+  async function answerQuestion(question) {
+    const llm = ctx.get('llm')
+    if (llm === undefined) return { ok: false, reason: '这个宿主没有提供模型接口。' }
+    const agent = pickAgent()
+    if (agent === null) return { ok: false, reason: '现在没有可以对话的会话。' }
+
+    const latest = agent.session?.requestHeader?.()?.config
+    const provider = latest?.provider ?? agent.options?.provider
+    const model = latest?.model ?? agent.options?.model
+    if (typeof provider !== 'string' || typeof model !== 'string') {
+      return { ok: false, reason: '这个会话还没选定模型。' }
+    }
+
+    const instruction = [
+      '你是用户桌面上的一只 Live2D 小人，用第一人称「我」说话。用户刚直接问了你一句：',
+      `「${question}」`,
+      '请用第一人称、口语、简短地回答，60 字以内。',
+      '不要解释你是 AI 模型，不要说「作为一个形象」这类话，不要列点，不要加引号。',
+      '如果这个问题需要查资料或跑工具才能答，就说你不知道，让他去主对话里问。',
+    ].join('\n')
+
+    let text = ''
+    try {
+      const options = {
+        provider,
+        model,
+        messages: [{
+          id: `live2d-ask-${Date.now()}`,
+          role: 'user',
+          content: [{ type: 'text', text: instruction }],
+          source: { kind: 'plugin', plugin: 'dsh-live2d-avatar' },
+        }],
+        maxTokens: 200,
+        sessionId: agent.session?.id,
+      }
+      for await (const chunk of llm.stream(options)) {
+        if (chunk.type === 'text-delta') text += chunk.text
+        else if (chunk.type === 'finish' && chunk.reason?.kind === 'error') {
+          return { ok: false, reason: '模型这次没答上来。' }
+        }
+      }
+    } catch (error) {
+      console.warn('[dsh-live2d] 回答问题失败：', error instanceof Error ? error.message : error)
+      return { ok: false, reason: '模型调用失败。' }
+    }
+
+    const cleaned = text.replace(/^["「『]|["」』]$/g, '').replace(/\s+/g, ' ').trim()
+    if (cleaned.length === 0) return { ok: false, reason: '……（它没说话）' }
+    return { ok: true, text: cleaned.slice(0, 200), emotion: 'happy' }
+  }
+
+  // 投喂计数写到 tmpdir：重启之后还记得喂过几次。
+  const FEED_LINES = [
+    '唔……还行吧，再来一口。',
+    '这个我收下了，谢谢。',
+    '有点甜。下次少放点糖。',
+    '吃归吃，活还是得干。',
+    '……你人还怪好的。',
+    '吃饱了才有力气陪你熬夜。',
+  ]
+  const feedFilePath = () => join(tmpdir(), 'dsh-live2d-feed.json')
+  function readFeed() {
+    try { return JSON.parse(readFileSyncSync(feedFilePath(), 'utf8')) } catch { return { count: 0, lastAt: 0 } }
+  }
+  function feedOnce() {
+    const prev = readFeed()
+    const count = (Number.isFinite(prev?.count) ? prev.count : 0) + 1
+    try {
+      writeFileSync(feedFilePath(), JSON.stringify({ count, lastAt: Date.now() }))
+    } catch {
+      // 记不住也不该拦着人喂 —— 只是次数会从 1 重新开始
+    }
+    const line = FEED_LINES[(count - 1) % FEED_LINES.length]
+    return { ok: true, text: `${line}（第 ${count} 次）`, emotion: 'love', count }
+  }
+
+  /**
+   * 查余额。没密钥就明说，不假装查过了。
+   *
+   * 只认两个来源：配置里的 balanceKey，或环境变量 DEEPSEEK_API_KEY。
+   * 请求由 Host 发出，密钥不出这一侧。
+   */
+  async function queryBalance() {
+    const fromConfig = typeof config?.balanceKey === 'string' && config.balanceKey.length > 0
+    const key = fromConfig ? config.balanceKey : (process.env.DEEPSEEK_API_KEY ?? '')
+    if (key.length === 0) {
+      return { ok: false, reason: '没配密钥：设 DEEPSEEK_API_KEY，或在插件配置里给 balanceKey。' }
+    }
+    const url = typeof config?.balanceUrl === 'string' && config.balanceUrl.length > 0
+      ? config.balanceUrl
+      : 'https://api.deepseek.com/user/balance'
+    try {
+      const res = await fetch(url, {
+        headers: { authorization: `Bearer ${key}`, accept: 'application/json' },
+        signal: AbortSignal.timeout(8000),
+      })
+      if (!res.ok) return { ok: false, reason: `余额接口返回 ${res.status}` }
+      const data = await res.json()
+      const info = Array.isArray(data?.balance_infos) ? data.balance_infos[0] : null
+      if (info === null || info === undefined) return { ok: false, reason: '返回里没有余额信息。' }
+      const currency = String(info.currency ?? '').toUpperCase()
+      const symbol = currency === 'CNY' ? '¥' : (currency === 'USD' ? '$' : '')
+      const total = String(info.total_balance ?? '?')
+      const suffix = symbol === '' && currency !== '' ? ` ${currency}` : ''
+      return { ok: true, text: `余额 ${symbol}${total}${suffix}`.trim(), raw: info }
+    } catch (error) {
+      return { ok: false, reason: `查询失败：${error instanceof Error ? error.message : String(error)}` }
+    }
+  }
   // ── HTTP 路由 ───────────────────────────────────────────────────────────
 
   /**
@@ -2562,7 +2858,9 @@ export function apply(ctx, config) {
    */
   const MUTATING_PATHS = new Set([
     '/live2d/poke',
+    '/live2d/ask',
     '/live2d/murmur',
+    '/live2d/feed',
     '/live2d/pet-exit',
     '/live2d/audio-status',
     '/live2d/probe-status',
@@ -2974,6 +3272,25 @@ export function apply(ctx, config) {
       return sendFile(res, absolute, 'max-age=300')
     }
 
+    // ── 右键菜单的三个动作 ──────────────────────────────────────────────
+    //
+    // 都只接受同源调用：页面自己发，别人从网页上打不进来（见上面的跨站闸门）。
+    if (pathname === '/live2d/ask') {
+      if (req.method !== 'POST') return sendJson(res, 405, { ok: false, reason: '只接受 POST' })
+      const body = await readJsonBody(req)
+      const question = typeof body?.text === 'string' ? body.text.trim().slice(0, 300) : ''
+      if (question.length === 0) return sendJson(res, 400, { ok: false, reason: '问句是空的。' })
+      return sendJson(res, 200, await answerQuestion(question))
+    }
+
+    if (pathname === '/live2d/feed') {
+      if (req.method !== 'POST') return sendJson(res, 405, { ok: false, reason: '只接受 POST' })
+      return sendJson(res, 200, feedOnce())
+    }
+
+    if (pathname === '/live2d/balance') {
+      return sendJson(res, 200, await queryBalance())
+    }
     return sendJson(res, 404, { error: 'unknown live2d route', pathname })
   }
 
