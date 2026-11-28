@@ -802,6 +802,32 @@ console.log('\n— 右键菜单：问一句 / 投喂 / 查余额 —')
   const bal = JSON.parse((await call('/live2d/balance')).body.toString('utf8'))
   assert('没密钥时明确说清楚', bal.ok === false && typeof bal.reason === 'string' && bal.reason.length > 0, bal.reason)
 }
+console.log('\n— 余额要按 provider 分派（余额 vs 剩余额度）—')
+{
+  const host = readFileSync(join(HERE, '..', 'host.js'), 'utf8')
+
+  // 订阅制查额度、按量查余额 —— 拿错接口只会 404
+  assert('认得出订阅制 provider', /function isQuotaProvider[\s\S]{0,200}opencode/.test(host))
+  assert('问 provider 自己的服务优先', host.includes("ctx.get('opencodeGoUsage')"))
+  assert('HTTP 兜底打的是 /usage', host.includes('`${base}/usage`'))
+  assert('默认 base 指向 zen/go/v1', host.includes('https://opencode.ai/zen/go/v1'))
+  assert('按量计费走 /user/balance', host.includes('api.deepseek.com/user/balance'))
+
+  // 额度是按窗口给的：滚动 / 周 / 月，percent 是「已用」
+  assert('三个窗口都读了', ['rolling', 'weekly', 'monthly'].every((k) => host.includes(k)))
+  // percent 是 0~100 的已用比例（官方解析层就按 >100 判非法），剩余 = 100 - percent
+  assert('percent 当已用算，显示剩余', /100 - used/.test(host) && /const used = Math\.max\(0, Math\.min\(100, row\.percent\)\)/.test(host))
+  assert('限流状态单独说', host.includes('rate-limited') && host.includes('已限流'))
+
+  // 密钥只在 Host 侧用，绝不下发到页面
+  assert('密钥不下发页面', !/post\('balance'[\s\S]{0,80}key/i.test(host))
+  assert('按 provider 猜密钥名', host.includes('OPENCODE_GO_API_KEY') && host.includes('DEEPSEEK_API_KEY'))
+
+  // 认不出的 provider 要明说，不能假装查过
+  assert('陌生 provider 明确回绝', host.includes('不认识的 provider'))
+  assert('没有会话时也明说', host.includes('不知道你用的是哪个 provider'))
+  assert('回复带上 provider/model', /suffix/.test(host) && host.includes('provider} / ${model'))
+}
 console.log('\n— 失败要留痕：静默 catch 与未接的 Promise —')
 {
   const host = readFileSync(join(HERE, '..', 'host.js'), 'utf8')

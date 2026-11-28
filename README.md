@@ -28,19 +28,32 @@
 | --- | --- | --- |
 | **问我一句…** | 出现输入框，回车后交给模型用第一人称回答，回复显示在气泡里 | 需要一个选定模型的会话 |
 | **投喂** | 计数 +1，回一句俏皮话，换 `love` 表情并抖一下 | 无（计数存在 `%TEMP%\dsh-live2d-feed.json`，重启还在） |
-| **查询余额** | 查模型账户余额 | 需要密钥，见下 |
+| **查询余额** | 按当前 provider 自动分派：按量计费查余额，订阅制查剩余额度 | 需要密钥，见下 |
 
-**余额怎么配**：默认读环境变量 `DEEPSEEK_API_KEY`，走官方 `https://api.deepseek.com/user/balance`。
-也可以在插件配置里指定：
+**它怎么知道你用的是哪个**：从当前会话的 provider/model 读，所以回话会带上
+`（provider / model）`，你能确认它问的是哪个账号。
+
+| provider 类型 | 查什么 | 走哪个接口 |
+| --- | --- | --- |
+| 按量计费（DeepSeek 官方等） | **余额**还剩多少钱 | `GET https://api.deepseek.com/user/balance` |
+| 订阅制（opencode-go） | **剩余额度**（5h 滚动 / 周 / 月） | 优先用它注册的 DSH 服务 `opencodeGoUsage.read()`；拿不到再 `GET https://opencode.ai/zen/go/v1/usage` |
+
+opencode-go 的额度返回里 `percent` 是**已用**百分比（0~100），所以显示的是
+`100 - percent`。三个窗口分别对应滚动 5 小时、当周、当月，任一窗口 `rate-limited`
+会直接标「已限流」。
+
+**密钥从哪来**：先看插件配置，再按 provider 猜环境变量名
+（`OPENCODE_GO_API_KEY` / `OPENCODE_API_KEY` / `DEEPSEEK_API_KEY`）。也可以显式指定：
 
 ```yaml
 config:
-  balanceKey: 'sk-...'                       # 或让它读环境变量
-  balanceUrl: 'https://api.deepseek.com/user/balance'   # 换别的服务时改这里
+  balanceKey: 'sk-...'                            # 强制用这个密钥
+  balanceUrl: 'https://api.deepseek.com/user/balance'   # 换按量计费的服务
+  quotaUrl: 'https://opencode.ai/zen/go/v1'       # 换订阅制的服务
 ```
 
-请求由 Host 发出，**密钥不会下发到页面**。没配密钥时它会直接说「没配密钥」，
-不会假装查过。
+请求由 Host 发出，**密钥不会下发到页面**。认不出的 provider、没配密钥、
+接口报错都会**明说原因**，不会假装查过。
 
 ## 30 秒装好（推荐）
 

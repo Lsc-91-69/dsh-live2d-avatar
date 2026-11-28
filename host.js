@@ -2804,15 +2804,114 @@ export function apply(ctx, config) {
     return { ok: true, text: `${line}（第 ${count} 次）`, emotion: 'love', count }
   }
 
-  /**
-   * 查余额。没密钥就明说，不假装查过了。
-   *
-   * 只认两个来源：配置里的 balanceKey，或环境变量 DEEPSEEK_API_KEY。
-   * 请求由 Host 发出，密钥不出这一侧。
-   */
-  async function queryBalance() {
-    const fromConfig = typeof config?.balanceKey === 'string' && config.balanceKey.length > 0
-    const key = fromConfig ? config.balanceKey : (process.env.DEEPSEEK_API_KEY ?? '')
+  // ── 余额 / 额度：按当前 provider 分派 ───────────────────────────────────
+  //
+  // 两类东西要分开：
+  //   · 按量计费（DeepSeek 官方）→ 查**余额**（还剩多少钱）
+  //   · 订阅制（opencode-go）    → 查**剩余额度**（滚动/周/月的百分比）
+  // 拿错接口问，得到的只会是 404，所以必须先认 provider。
+  //
+  // opencode-go 的额度有两个来源，优先用第一个：
+  //   1) 它自己注册的 DSH 服务 opencodeGoUsage（read()），不碰密钥最干净
+  //   2) HTTP：GET {base}/usage，Bearer 密钥。base 默认 https://opencode.ai/zen/go/v1
+  //      返回 { usage: { rolling|weekly|monthly: { status, percent, resetsAt } } }
+  //      percent 是**已用**比例（0~1）。
+
+  /** 当前会话用的 provider / model。拿不到就是 null。 */
+  function currentTarget() {
+    const agent = pickAgent()
+    if (agent === null) return null
+    const latest = agent.session?.requestHeader?.()?.config
+    const provider = latest?.provider ?? agent.options?.provider
+    const model = latest?.model ?? agent.options?.model
+    if (typeof provider !== 'string') return null
+    return { provider, model: typeof model === 'string' ? model : '' }
+  }
+
+  /** 这个 provider 是不是订阅制（查额度而不是余额）。 */
+  function isQuotaProvider(provider) {
+    const id = provider.toLowerCase()
+    return id.includes('opencode')
+  }
+
+  /** 取密钥：配置 > 环境变量（按 provider 猜几个常见名）。 */
+  function resolveKey(provider) {
+    if (typeof config?.balanceKey === 'string' && config.balanceKey.length > 0) return config.balanceKey
+    const id = provider.toLowerCase()
+    const candidates = []
+    if (id.includes('opencode')) candidates.push('OPENCODE_GO_API_KEY', 'OPENCODE_API_KEY')
+    if (id.includes('deepseek')) candidates.push('DEEPSEEK_API_KEY')
+    candidates.push('OPENCODE_GO_API_KEY', 'DEEPSEEK_API_KEY')
+    for (const name of candidates) {
+      const value = process.env[name]
+      if (typeof value === 'string' && value.length > 0) return value
+    }
+    return ''
+  }
+
+  /** 把百分比说成人话：剩多少。 */
+  function formatQuota(usage) {
+    const windows = [
+      ['rolling', '5h'],
+      ['weekly', '周'],
+      ['monthly', '月'],
+    ]
+    const parts = []
+    for (const [key, label] of windows) {
+      const row = usage?.[key]
+      if (row === null || row === undefined || typeof row.percent !== 'number') continue
+      // percent 是**已用**百分比（0~100，官方上限校验 percent > 100 判非法），
+      // 所以剩余是 100 - percent。写成 1 - percent 会把 4% 算成「剩 0%」。
+      const used = Math.max(0, Math.min(100, row.percent))
+      const left = 100 - used
+      const pct = Math.round(left)
+      parts.push(row.status === 'rate-limited' ? `${label} 已限流` : `${label} 剩 ${pct}%`)
+    }
+    return parts.join(' · ')
+  }
+
+  /** 订阅制：优先问 provider 自己的服务，其次 HTTP。 */
+  async function queryQuota(provider) {
+    // 1) provider 自己注册的 DSH 服务
+    try {
+      const service = ctx.get('opencodeGoUsage')
+      if (service !== undefined && typeof service.read === 'function') {
+        const usage = await service.read()
+        const text = formatQuota(usage)
+        if (text.length > 0) return { ok: true, kind: 'quota', text: `额度 ${text}`, raw: usage }
+      }
+    } catch (error) {
+      // 服务在但不通（比如刚启动）——继续往下走 HTTP，不在这里放弃
+      console.warn('[dsh-live2d] 读 opencodeGoUsage 失败：', error instanceof Error ? error.message : error)
+    }
+
+    // 2) 自己发一次 HTTP
+    const key = resolveKey(provider)
+    if (key.length === 0) {
+      return { ok: false, reason: `查不到额度：没找到 ${provider} 的密钥（OPENCODE_GO_API_KEY）。` }
+    }
+    const base = typeof config?.quotaUrl === 'string' && config.quotaUrl.length > 0
+      ? config.quotaUrl.replace(/\/+$/, '')
+      : 'https://opencode.ai/zen/go/v1'
+    try {
+      const res = await fetch(`${base}/usage`, {
+        headers: { authorization: `Bearer ${key}`, accept: 'application/json' },
+        signal: AbortSignal.timeout(8000),
+      })
+      if (!res.ok) return { ok: false, reason: `额度接口返回 ${res.status}` }
+      const data = await res.json()
+      const usage = data?.usage ?? data
+      const text = formatQuota(usage)
+      if (text.length === 0) return { ok: false, reason: '额度返回里没有可读的数据。' }
+      return { ok: true, kind: 'quota', text: `额度 ${text}`, raw: usage }
+    } catch (error) {
+      return { ok: false, reason: `查询失败：${error instanceof Error ? error.message : String(error)}` }
+    }
+  }
+
+  /** 按量计费：官方余额接口。 */
+  async function queryMoney(provider) {
+    const key = resolveKey(provider)
     if (key.length === 0) {
       return { ok: false, reason: '没配密钥：设 DEEPSEEK_API_KEY，或在插件配置里给 balanceKey。' }
     }
@@ -2832,10 +2931,40 @@ export function apply(ctx, config) {
       const symbol = currency === 'CNY' ? '¥' : (currency === 'USD' ? '$' : '')
       const total = String(info.total_balance ?? '?')
       const suffix = symbol === '' && currency !== '' ? ` ${currency}` : ''
-      return { ok: true, text: `余额 ${symbol}${total}${suffix}`.trim(), raw: info }
+      return { ok: true, kind: 'money', text: `余额 ${symbol}${total}${suffix}`.trim(), raw: info }
     } catch (error) {
       return { ok: false, reason: `查询失败：${error instanceof Error ? error.message : String(error)}` }
     }
+  }
+
+  /**
+   * 查余额 / 额度，按当前 provider 分派。
+   *
+   * 密钥只在这一侧用，永远不下发到页面。
+   */
+  async function queryBalance() {
+    const target = currentTarget()
+    if (target === null) {
+      return { ok: false, reason: '现在没有进行中的会话，不知道你用的是哪个 provider。' }
+    }
+    const { provider, model } = target
+    const suffix = model.length > 0 ? `（${provider} / ${model}）` : `（${provider}）`
+
+    if (isQuotaProvider(provider)) {
+      const result = await queryQuota(provider)
+      return result.ok === true ? { ...result, text: `${result.text}${suffix}` } : result
+    }
+
+    // 认不出的 provider 也要说清楚，别让人以为查过了
+    const knownMoney = provider.toLowerCase().includes('deepseek')
+    if (!knownMoney && !(typeof config?.balanceUrl === 'string' && config.balanceUrl.length > 0)) {
+      return {
+        ok: false,
+        reason: `不认识的 provider ${suffix}：没找到它的余额接口。可以在配置里给 balanceUrl 指一个。`,
+      }
+    }
+    const result = await queryMoney(provider)
+    return result.ok === true ? { ...result, text: `${result.text}${suffix}` } : result
   }
   // ── HTTP 路由 ───────────────────────────────────────────────────────────
 
