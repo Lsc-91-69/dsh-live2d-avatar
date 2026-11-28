@@ -683,7 +683,7 @@ ${engine}
     say('（查着呢…）', LABEL.status);
     fetch('/live2d/balance', { cache: 'no-store' }).then(function (r) { return r.json(); }).then(function (res) {
       if (!res || res.ok !== true) { say((res && res.reason) || '查不到余额。', LABEL.status); return; }
-      say(res.text, LABEL.status);
+      say(res.text, res.tag || LABEL.status);
     }).catch(function () { say('查询失败。', LABEL.status); });
   }
 
@@ -2948,11 +2948,14 @@ export function apply(ctx, config) {
       return { ok: false, reason: '现在没有进行中的会话，不知道你用的是哪个 provider。' }
     }
     const { provider, model } = target
-    const suffix = model.length > 0 ? `（${provider} / ${model}）` : `（${provider}）`
+    // provider/model 放进标签位，别把本来就不大的气泡挤满
+    const shortProvider = provider.replace(/^dsh-/, '')
+    const tag = model.length > 0 ? `${shortProvider} · ${model}` : shortProvider
+    const suffix = `（${provider}）`
 
     if (isQuotaProvider(provider)) {
       const result = await queryQuota(provider)
-      return result.ok === true ? { ...result, text: `${result.text}${suffix}` } : result
+      return result.ok === true ? { ...result, tag } : result
     }
 
     // 认不出的 provider 也要说清楚，别让人以为查过了
@@ -2964,7 +2967,7 @@ export function apply(ctx, config) {
       }
     }
     const result = await queryMoney(provider)
-    return result.ok === true ? { ...result, text: `${result.text}${suffix}` } : result
+    return result.ok === true ? { ...result, tag } : result
   }
   // ── HTTP 路由 ───────────────────────────────────────────────────────────
 

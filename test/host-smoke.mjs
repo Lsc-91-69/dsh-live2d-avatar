@@ -826,7 +826,7 @@ console.log('\n— 余额要按 provider 分派（余额 vs 剩余额度）—')
   // 认不出的 provider 要明说，不能假装查过
   assert('陌生 provider 明确回绝', host.includes('不认识的 provider'))
   assert('没有会话时也明说', host.includes('不知道你用的是哪个 provider'))
-  assert('回复带上 provider/model', /suffix/.test(host) && host.includes('provider} / ${model'))
+  assert('provider/model 放在标签位', host.includes('const tag = model.length') && host.includes('{ ...result, tag }'))
 }
 console.log('\n— 失败要留痕：静默 catch 与未接的 Promise —')
 {
