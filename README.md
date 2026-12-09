@@ -85,17 +85,50 @@ Invoke-RestMethod http://127.0.0.1:<端口>/live2d/manifest | ConvertTo-Json -De
 # ok=true 且 expressions 有 17 项 → 模型也通了
 ```
 
-### 出问题了看这里
+### 装上了但没反应？按这个顺序查
 
-| 现象 | 先查什么 |
+**先跑诊断**（不会改任何文件）：
+
+```powershell
+pwsh -File .\install.ps1 -Doctor
+```
+
+它会逐项检查并告诉你缺什么：
+
+| 检查项 | 缺了会怎样 |
 | --- | --- |
-| 桌面没有形象 | `%TEMP%\dsh-live2d-pet.log` 最后 20 行。最常见是没装 PowerShell 7 或 WebView2 Runtime |
-| 有形象但不动、不换表情 | `manifest` 返回的 `expressions` 是不是空——空说明 `model/` 没拿到 |
-| 启用/停用插件没反应 | 改完 `host.js` 必须停用再启用一次（HMR 不重载 Host 侧代码） |
-| 想关掉桌宠 | 按 Esc，或在插件配置里设 `desktopPet: 'off'` |
-| 拖动跟不上鼠标 | 已知只在跨屏、且两块屏缩放不同时出现；同屏已修好 |
-| 电脑变烫 | 待机渲染已限到 30fps（单核 44%→27%）。还想更省就设 `desktopPet: 'off'` |
+| PowerShell 7（`pwsh`） | **桌宠完全起不来**，DSH 界面本身正常。这是最常见的一环 |
+| WebView2 Runtime | 桌宠窗口建不出来 |
+| Node.js 22+ | 插件与 pnpm 都跑不起来 |
+| pnpm | 依赖装不进去，等于没装 |
 
+`winget install Microsoft.PowerShell` / `winget install Microsoft.EdgeWebView2Runtime` / `winget install pnpm`。
+
+**再看运行期**。DSH 起来以后访问这一条，能一次看全：
+
+```powershell
+Invoke-RestMethod http://127.0.0.1:<端口>/live2d/health | ConvertTo-Json -Depth 4
+```
+
+```
+ok = True
+[ok] PowerShell 7        C:\Program Files\PowerShell\7\pwsh.exe
+[ok] 桌宠外壳脚本        ...\pet\dsh-pet.ps1
+[ok] WebView2 程序集     3 个 dll 在 ...\pet\lib
+[ok] 模型                c_0120 @ ...\model
+[ok] 桌宠进程            pid 7752
+```
+
+哪一项不 `ok`，它的 `detail` 就写着原因，`advice` 里也给了下一步。
+
+**三个最常见的坑**：
+
+1. **装完没重启 DSH** —— bundle 列表只在启动时读，不重启不会加载。
+2. **DSH 最小化了** —— 桌宠跟着 DSH 的生命周期，DSH 退出它就退场。
+3. **改了 `host.js` 没停用再启用** —— HMR 不重载 Host 侧代码。
+
+还不行就看日志：`%TEMP%\dsh-live2d-pet.log`（桌宠外壳自己的输出）、
+`%TEMP%\dsh-live2d-pet-launch.log`（拉起失败的原因）。
 ---
 
 ## 手动安装（不想用脚本时）

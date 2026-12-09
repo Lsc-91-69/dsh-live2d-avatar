@@ -2849,7 +2849,24 @@ export function apply(ctx, config) {
     return ''
   }
 
-  /** 把百分比说成人话：剩多少。 */
+  /** 把 resetsAt 说成一眼能懂的短时间：今天给 HH:mm，本周给周几，更远给月-日。 */
+  function formatReset(iso, window) {
+    if (typeof iso !== 'string' || iso.length === 0) return ''
+    const at = new Date(iso)
+    if (Number.isNaN(at.getTime())) return ''
+    const now = Date.now()
+    const diff = at.getTime() - now
+    if (diff <= 0) return '即将重置'
+    const dayMs = 24 * 60 * 60 * 1000
+    const two = (n) => String(n).padStart(2, '0')
+    // 按月看的窗口写成「周一」会歧义（跨月就不知道是哪个月），一律给月-日
+    if (window === 'monthly') return `${two(at.getMonth() + 1)}-${two(at.getDate())}`
+    if (diff < dayMs) return `${two(at.getHours())}:${two(at.getMinutes())}`
+    if (diff < 7 * dayMs) return `周${'日一二三四五六'[at.getDay()]}`
+    return `${two(at.getMonth() + 1)}-${two(at.getDate())}`
+  }
+
+  /** 把百分比说成人话：剩多少，什么时候重置。 */
   function formatQuota(usage) {
     const windows = [
       ['rolling', '5h'],
@@ -2860,12 +2877,17 @@ export function apply(ctx, config) {
     for (const [key, label] of windows) {
       const row = usage?.[key]
       if (row === null || row === undefined || typeof row.percent !== 'number') continue
-      // percent 是**已用**百分比（0~100，官方上限校验 percent > 100 判非法），
+      // percent 是**已用**百分比（0~100，官方解析层按 percent > 100 判非法），
       // 所以剩余是 100 - percent。写成 1 - percent 会把 4% 算成「剩 0%」。
       const used = Math.max(0, Math.min(100, row.percent))
       const left = 100 - used
-      const pct = Math.round(left)
-      parts.push(row.status === 'rate-limited' ? `${label} 已限流` : `${label} 剩 ${pct}%`)
+      if (row.status === 'rate-limited') {
+        const reset = formatReset(row.resetsAt, key)
+        parts.push(`${label} 已限流${reset ? `（${reset}重置）` : ''}`)
+        continue
+      }
+      const reset = formatReset(row.resetsAt, key)
+      parts.push(`${label} 剩 ${Math.round(left)}%${reset ? `（${reset}重置）` : ''}`)
     }
     return parts.join(' · ')
   }
@@ -3422,6 +3444,83 @@ export function apply(ctx, config) {
 
     if (pathname === '/live2d/balance') {
       return sendJson(res, 200, await queryBalance())
+    }
+    // ── 装不明白时的一条命令 ────────────────────────────────────────────
+    //
+    // 「装上了，但桌宠没出现」是最常见的求助。让人去翻 %TEMP% 里两个日志不现实，
+    // 这里把能自动判定的都列出来，一个 URL 看完。
+    //
+    // 只读、不含任何密钥。服务只监听回环地址，外面打不进来。
+    if (pathname === '/live2d/health') {
+      const report = { ok: true, plugin: 'dsh-live2d-avatar', checks: [], advice: [] }
+      const add = (name, pass, detail) => {
+        report.checks.push({ name, pass: pass === true, detail: String(detail ?? '') })
+        if (pass !== true) report.ok = false
+      }
+
+      // 1) 桌宠外壳依赖 pwsh 7
+      const pwsh = findPwsh()
+      add('PowerShell 7', pwsh !== null,
+        pwsh ?? '没找到。装：winget install Microsoft.PowerShell')
+      if (pwsh === null) report.advice.push('没装 PowerShell 7 的话桌宠起不来（DSH 界面本身不受影响）。')
+
+      // 2) 外壳脚本与 WebView2 程序集
+      const petScript = join(HERE, PET_SCRIPT)
+      add('桌宠外壳脚本', existsSync(petScript), petScript)
+      const dllDir = join(dirname(petScript), 'lib')
+      const dlls = existsSync(dllDir) ? readdirSync(dllDir).filter((f) => f.endsWith('.dll')) : []
+      add('WebView2 程序集', dlls.length >= 2, `${dlls.length} 个 dll 在 ${dllDir}`)
+
+      // 3) 模型
+      let modelOk = false
+      let modelDetail = ''
+      try {
+        const model = await ensureModel()
+        if (model === null) modelDetail = cachedError ?? '没找到可用模型'
+        else {
+          modelOk = true
+          modelDetail = `${model.name} @ ${model.dir}`
+        }
+      } catch (error) {
+        modelDetail = error instanceof Error ? error.message : String(error)
+      }
+      add('模型', modelOk, modelDetail)
+      if (!modelOk) {
+        report.advice.push(`模型没找到。可用的位置：${modelDirCandidates(config).join(' | ')}`)
+      }
+
+      // 4) 桌宠进程
+      add('桌宠进程', petStatus.state === 'running',
+        petStatus.state === 'running' ? `pid ${petStatus.pid}` : `${petStatus.state}：${petStatus.detail}`)
+      if (petStatus.state !== 'running') {
+        report.advice.push(`拉起失败的原因看 ${petStatus.log ?? join(tmpdir(), 'dsh-live2d-pet-launch.log')}`)
+      }
+
+      // 5) 语音（默认关，不算失败）
+      report.speech = {
+        enabled: speech.enabled === true,
+        missing: speechMissing(),
+      }
+
+      // 远程排查用：对方把这段贴过来，就知道跑在哪套环境上。
+      // 路径和环境变量都不是秘密（都是本机公开信息），但**不含任何密钥**。
+      let pluginVersion = ''
+      try {
+        const pkgText = readFileSyncSync(join(HERE, 'package.json'), 'utf8')
+        pluginVersion = JSON.parse(pkgText).version ?? ''
+      } catch { /* 读不到不影响诊断 */ }
+      report.runtime = {
+        plugin: pluginVersion,
+        node: process.version,
+        platform: process.platform,
+        profile: process.env.DSH_PROFILE ?? null,
+        installDir: process.env.DSH_INSTALL_DIR ?? null,
+      }
+      report.pet = { state: petStatus.state, mode: petStatus.mode, pid: petStatus.pid, detail: petStatus.detail }
+      report.model = { ok: modelOk, detail: modelDetail }
+
+      if (report.ok) report.advice.push('全部就绪。桌面没看到形象的话，先确认 DSH 是不是最小化了 —— 桌宠跟着 DSH 的生命周期走。')
+      return sendJson(res, 200, report)
     }
     return sendJson(res, 404, { error: 'unknown live2d route', pathname })
   }

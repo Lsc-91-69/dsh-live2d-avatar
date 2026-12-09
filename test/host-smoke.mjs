@@ -828,6 +828,33 @@ console.log('\n— 余额要按 provider 分派（余额 vs 剩余额度）—')
   assert('没有会话时也明说', host.includes('不知道你用的是哪个 provider'))
   assert('provider/model 放在标签位', host.includes('const tag = model.length') && host.includes('{ ...result, tag }'))
 }
+console.log('\n— 装不明白时能自己查（/live2d/health）—')
+{
+  const host = readFileSync(join(HERE, '..', 'host.js'), 'utf8')
+  assert('有 health 路由', host.includes('/live2d/health'))
+  assert('查 pwsh', /health[\s\S]{0,1200}findPwsh\(\)/.test(host))
+  assert('查桌宠进程', /health[\s\S]{0,2000}petStatus\.state/.test(host))
+  assert('查模型', /health[\s\S]{0,1600}ensureModel\(\)/.test(host))
+  assert('查 WebView2 程序集', host.includes("endsWith('.dll')"))
+  assert('失败时给建议', host.includes('report.advice.push'))
+
+  const res = await call('/live2d/health')
+  check('health 返回 200', res.status, 200)
+  const rep = JSON.parse(res.body.toString('utf8'))
+  assert('health 有 checks', Array.isArray(rep.checks) && rep.checks.length >= 4, typeof rep.checks)
+  assert('每条 check 都有名字', rep.checks.every((c) => typeof c.name === 'string'))
+  assert('health 不带密钥', !/sk-[A-Za-z0-9]{8}/.test(JSON.stringify(rep)))
+}
+
+console.log('\n— 额度要带重置时间（否则看不出刚重置还是快到期）—')
+{
+  const host = readFileSync(join(HERE, '..', 'host.js'), 'utf8')
+  assert('有 formatReset', host.includes('function formatReset'))
+  assert('当天用 HH:mm', /diff < dayMs[\s\S]{0,80}getHours/.test(host))
+  assert('一周内用周几', host.includes('日一二三四五六'))
+  assert('更远用月-日', /getMonth\(\) \+ 1/.test(host))
+  assert('额度行里带上重置', /剩 \$\{Math\.round\(left\)\}%/.test(host) && host.includes('重置）'))
+}
 console.log('\n— 失败要留痕：静默 catch 与未接的 Promise —')
 {
   const host = readFileSync(join(HERE, '..', 'host.js'), 'utf8')
