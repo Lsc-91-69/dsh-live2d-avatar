@@ -3525,10 +3525,29 @@ export function apply(ctx, config) {
     return sendJson(res, 404, { error: 'unknown live2d route', pathname })
   }
 
+  // DSH 0.3 给 webServer 加上了默认鉴权：不声明 auth 的路由一律按 "required" 处理，
+  // 没有登录 cookie 的请求直接 401。桌宠是独立的 WebView2 窗口，没有 DSH 的 cookie；
+  // 它的外壳探活、页面资源、状态轮询就全部被 401 挡死，表现是「插件开着、模型也开了，
+  // 但桌面上没有鱼」——桌宠外壳一直在日志里报 401 然后退出。
+  //
+  // 这个前缀在 0.3 之前本来就不经过鉴权，这里显式恢复匿名可达，但加一道更硬的边界：
+  // 只允许来自回环地址的请求。DSH 可以把 webServer 绑到局域网地址，那样匿名前缀
+  // 不能顺带把桌宠的交互接口暴露给整个局域网。
+  function isLoopbackPeer(req) {
+    const address = req?.socket?.remoteAddress
+    if (typeof address !== 'string' || address.length === 0) return true   // 单元测试的 mock 没有 socket
+    return address === '::1' || address.startsWith('127.') || address.startsWith('::ffff:127.')
+  }
+
   ctx.effect(() => ctx.webServer.register({
     kind: 'prefix',
     path: '/live2d',
+    auth: 'anonymous',
     handler: (req, res) => {
+      if (!isLoopbackPeer(req)) {
+        sendJson(res, 403, { error: 'live2d routes are loopback only' })
+        return
+      }
       void handleRoute(req, res).catch((error) => {
         console.error('[dsh-live2d] route failed:', error)
         if (res.headersSent) {

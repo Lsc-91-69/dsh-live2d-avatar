@@ -68,14 +68,14 @@ const assert = (label, condition, detail = '') => {
 }
 
 const route = captured.routes[0]
-async function call(url, headers = {}, method = 'GET') {
+async function call(url, headers = {}, method = 'GET', socket = null) {
   const chunks = []
   const res = new Writable({ write(chunk, _encoding, callback) { chunks.push(chunk); callback() } })
   res.statusCode = 0
   res.headers = null
   res.writeHead = (status, headers) => { res.statusCode = status; res.headers = headers ?? {}; return res }
   const finished = new Promise(resolve => res.on('finish', resolve))
-  await route.handler({ url, headers, method }, res)
+  await route.handler({ url, headers, method, socket }, res)
   await finished
   const body = Buffer.concat(chunks)
   return { status: res.statusCode, headers: res.headers, body }
@@ -84,6 +84,13 @@ const json = async (url) => JSON.parse((await call(url)).body.toString('utf8'))
 
 console.log('— 注册 —')
 check('route', captured.routes.map(r => `${r.kind} ${r.path}`), ['prefix /live2d'])
+// DSH 0.3 的 webServer 默认要求登录 cookie（401）。桌宠是独立 WebView2，没有 DSH cookie，
+// 所以这个前缀必须显式声明 anonymous；安全边界改由 handler 自己只放行回环地址。
+check('route 显式 anonymous（否则 0.3 必 401）', route.auth, 'anonymous')
+check('回环 IPv4 放行', (await call('/live2d/manifest', {}, 'GET', { remoteAddress: '127.0.0.1' })).status, 200)
+check('回环 IPv6 放行', (await call('/live2d/manifest', {}, 'GET', { remoteAddress: '::1' })).status, 200)
+check('IPv4 映射回环放行', (await call('/live2d/manifest', {}, 'GET', { remoteAddress: '::ffff:127.0.0.1' })).status, 200)
+check('局域网来源拒绝', (await call('/live2d/manifest', {}, 'GET', { remoteAddress: '192.168.1.50' })).status, 403)
 check('tool', captured.tools.map(tool => tool.name), ['live2d_express'])
 // 本插件现在注册两个段落：tool:live2d（气泡怎么写）+ dsh-live2d/language（用中文思考）。
 // 按集合比较，不依赖注册顺序。
