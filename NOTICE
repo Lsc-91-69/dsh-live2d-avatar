@@ -48,6 +48,8 @@ Files  : Microsoft.Web.WebView2.Core.dll (netcoreapp3.0)
 
 `model/` 里的 `c_0120` 及其配套贴图 / 表情 / 动作 / 物理文件，
 是**其他作者免费分享**出来的 Live2D 角色模型。
+根目录的 `icon.png`（Plugin Manager 里显示的插件图标）就是该模型自带的
+`model/icon.png`，同样属于模型美术，**仅限非商用**（随模型一起遵守本节条款）。
 
 > ### 授权条件：不得用于商业用途
 >
